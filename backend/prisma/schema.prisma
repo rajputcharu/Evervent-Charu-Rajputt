@@ -1,0 +1,135 @@
+// =============================================================================
+// Prisma Schema — Enterprise Subscription Management System
+// =============================================================================
+//
+// WHY PostgreSQL (SQL) OVER NoSQL?
+// ---------------------------------
+// 1. RELATIONAL INTEGRITY: Subscriptions have hard relationships — each belongs
+//    to an owner (User) and many Departments. Foreign keys enforce this at the
+//    DB level, not just in application code.
+//
+// 2. ACID TRANSACTIONS: When we transfer ownership or update department
+//    assignments, we need both steps to either fully commit or fully rollback.
+//    PostgreSQL guarantees this. MongoDB's multi-document transactions are
+//    possible but add complexity.
+//
+// 3. UNIQUE CONSTRAINTS: The @@unique([tool_name, vendor]) prevents duplicate
+//    subscriptions at the database level, which is a hard business rule.
+//    SQL enforces this with zero extra code.
+//
+// 4. COMPLEX QUERIES: Filtering subscriptions by status AND department (M2M join)
+//    is trivial in SQL. In NoSQL, you'd denormalize or do multiple round trips.
+//
+// 5. DATA CONSISTENCY: Subscription data is financial/compliance-critical.
+//    Consistency > Availability in this domain (CP in CAP theorem).
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// --- Enums -------------------------------------------------------------------
+
+// Role controls what a user can do (future: RBAC enforcement)
+enum Role {
+  ADMIN  // Can manage all subscriptions, users, departments
+  MEMBER // Can view and edit assigned subscriptions
+}
+
+// Status tracks the lifecycle of a subscription
+enum Status {
+  TRIAL     // Evaluation period — not yet committed
+  ACTIVE    // Paid and in use
+  PAUSED    // Temporarily suspended (e.g., budget freeze)
+  CANCELLED // Terminated before renewal date
+  EXPIRED   // Renewal date passed without renewal
+}
+
+// PaymentCycle determines billing frequency
+enum PaymentCycle {
+  MONTHLY
+  YEARLY
+}
+
+// --- Models ------------------------------------------------------------------
+
+// User: represents an employee who owns/manages subscriptions.
+// Keeping User separate (not hardcoding names) allows ownership transfer
+// without data loss and supports future authentication integration.
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique // One account per email address
+  role         Role     @default(MEMBER)
+  passwordHash String   @default("")
+  isActive     Boolean  @default(true) // Active users can log in; inactive are suspended
+  adminId      String   @default("") // Tenant key: own id for admins, creator's id for members
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // A user can own multiple subscriptions
+  subscriptions Subscription[]
+}
+
+// Department: an organizational unit (Engineering, HR, Finance, etc.)
+// Stored as its own model (not an enum) because departments can be added
+// dynamically by admins without a schema migration.
+model Department {
+  id        String   @id @default(cuid())
+  name      String
+  adminId   String   @default("") // Tenant key
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Many-to-many with Subscription (Prisma manages the join table implicitly)
+  subscriptions Subscription[]
+
+  @@unique([name, adminId]) // Name unique per tenant, not globally
+}
+
+// Subscription: the core entity of this system.
+// Tracks every software tool the organization pays for.
+model Subscription {
+  id           String       @id @default(cuid())
+  tool_name    String       // e.g. "Slack", "GitHub", "Notion"
+  vendor       String       // e.g. "Salesforce", "Microsoft"
+  plan         String       // e.g. "Business+", "Enterprise"
+  start_date   DateTime     // When the subscription started
+  renewal_date DateTime     // When the next renewal/expiry occurs
+  payment_cycle PaymentCycle // MONTHLY or YEARLY
+  status       Status       @default(TRIAL)
+  seats        Int          @default(1)   // Number of licenses
+  cost         Decimal?     @db.Decimal(10, 2) // Cost per seat (optional)
+
+  // --- Relationships ---
+
+  // Owner: the employee responsible for this subscription
+  // FK enforced at DB level — can't assign a non-existent user as owner
+  ownerId String
+  owner   User   @relation(fields: [ownerId], references: [id])
+
+  adminId String @default("") // Tenant key
+
+  // Departments: which teams use this tool (many-to-many)
+  // Prisma generates a hidden "_DepartmentToSubscription" join table
+  departments Department[]
+
+  // --- Soft Delete ---
+  // We use soft delete instead of hard delete so that:
+  // 1. Audit trail is preserved (who cancelled what, when)
+  // 2. Finance can review historical spend
+  // 3. Accidental deletions can be recovered
+  deletedAt DateTime? // NULL means active; set to NOW() on "delete"
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // --- Constraints ---
+  // Prevent creating two subscriptions for the same tool+vendor combination per tenant.
+  @@unique([tool_name, vendor, adminId])
+}
